@@ -13,7 +13,6 @@ class CameraMonitor:
     def __init__(self):
         self._lock = threading.Lock()
         self._capture_lock = threading.Lock()
-        self._browser_processing_lock = threading.Lock()
         self._capture = None
         self._thread = None
         self._frame = None
@@ -22,24 +21,10 @@ class CameraMonitor:
         self._stop_event = threading.Event()
         self._generation = 0
         self._gemini = None
-        self._browser_mode = False
-        self._browser_last_frame_at = None
-        self._browser_frame_count = 0
-        self._browser_subtractor = None
-        self._browser_tracker = None
-        self._browser_on_movement = None
 
     def status(self) -> dict:
         with self._lock:
-            status = dict(self._status)
-            browser_mode = self._browser_mode
-            last_frame_at = self._browser_last_frame_at
-        if browser_mode and last_frame_at is not None and time.monotonic() - last_frame_at > 10:
-            return {
-                "state": "disconnected",
-                "message": "O celular parou de enviar imagens. Toque em iniciar câmera para reconectar.",
-            }
-        return status
+            return dict(self._status)
 
     def set_gemini_analyzer(self, analyzer: GeminiAnalyzer) -> None:
         self._gemini = analyzer
@@ -63,78 +48,16 @@ class CameraMonitor:
         )
         self._thread.start()
 
-    def start_browser(self, on_movement) -> None:
-        self.stop()
-        with self._lock:
-            self._browser_mode = True
-            self._browser_last_frame_at = None
-            self._browser_frame_count = 0
-            self._browser_subtractor = cv2.createBackgroundSubtractorMOG2(
-                history=300, varThreshold=28, detectShadows=True
-            )
-            self._browser_tracker = MovementTracker()
-            self._browser_on_movement = on_movement
-            self._status = {
-                "state": "connecting",
-                "message": "Aguardando imagens da câmera do celular...",
-            }
-
-    def submit_browser_frame(self, frame) -> str:
-        with self._browser_processing_lock:
-            with self._lock:
-                if not self._browser_mode:
-                    return "inactive"
-                now = time.monotonic()
-                if (
-                    self._browser_last_frame_at is not None
-                    and now - self._browser_last_frame_at < 0.5
-                ):
-                    return "rate_limited"
-                self._browser_last_frame_at = now
-                self._browser_frame_count += 1
-                frame_count = self._browser_frame_count
-                zones = list(self._zones)
-                subtractor = self._browser_subtractor
-                tracker = self._browser_tracker
-                callback = self._browser_on_movement
-                self._status = {"state": "online", "message": "Câmera do celular conectada."}
-
-            height, width = frame.shape[:2]
-            if self._gemini is not None:
-                self._gemini.submit(frame, zones)
-            detections = self._detect(frame, subtractor)
-            if frame_count > 4:
-                events = tracker.update(
-                    [(x / width, y / height) for x, y in detections],
-                    zones,
-                    time.monotonic(),
-                )
-                for event in events:
-                    callback(event)
-
-            ok, encoded = cv2.imencode(".jpg", frame)
-            if ok:
-                with self._lock:
-                    if self._browser_mode:
-                        self._frame = encoded.tobytes()
-            return "accepted"
-
     def stop(self) -> None:
         self._stop_event.set()
-        with self._browser_processing_lock:
-            with self._capture_lock:
-                if self._capture is not None:
-                    self._capture.release()
-                    self._capture = None
-            with self._lock:
-                self._generation += 1
-                self._frame = None
-                self._browser_mode = False
-                self._browser_last_frame_at = None
-                self._browser_subtractor = None
-                self._browser_tracker = None
-                self._browser_on_movement = None
-                self._status = {"state": "disconnected", "message": "Câmera desconectada."}
+        with self._capture_lock:
+            if self._capture is not None:
+                self._capture.release()
+                self._capture = None
+        with self._lock:
+            self._generation += 1
+            self._frame = None
+            self._status = {"state": "disconnected", "message": "Câmera desconectada."}
 
     def frames(self):
         while True:

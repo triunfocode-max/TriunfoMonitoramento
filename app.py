@@ -1,27 +1,25 @@
 from __future__ import annotations
 
 import atexit
-import hmac
 import ipaddress
 import json
 import os
-import secrets
 import sqlite3
 import socket
 import threading
+import tempfile
 from contextlib import contextmanager
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import cv2
-import numpy as np
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template, request, session
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory
 from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.utils import secure_filename
 
-from gemini_vision import GeminiAnalyzer
+from gemini_vision import GeminiAnalyzer, GeminiVisionClient
 from vision import CameraMonitor
 
 
@@ -30,27 +28,19 @@ load_dotenv(ROOT / ".env")
 DATA_DIR = Path(os.getenv("DATA_DIR", str(ROOT / "data")))
 DATABASE = DATA_DIR / "monitor.db"
 ZONES_FILE = DATA_DIR / "zones.json"
+MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+}
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_bytes(32)
-ACCESS_TOKEN = os.getenv("CAMERA_ACCESS_TOKEN") or secrets.token_urlsafe(24)
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=bool(os.getenv("RENDER_EXTERNAL_URL")),
-    MAX_CONTENT_LENGTH=1_000_000,
-)
+app.config["MAX_CONTENT_LENGTH"] = MAX_VIDEO_UPLOAD_BYTES
 monitor = CameraMonitor()
 zones_lock = threading.Lock()
 gemini = GeminiAnalyzer(lambda items, occurred_at: record_observations(items, occurred_at))
-
-
-@app.before_request
-def require_session():
-    if request.path.startswith("/api/") and request.endpoint != "authorize":
-        if not session.get("authenticated"):
-            return jsonify({"error": "Acesso restrito. Abra o link de acesso do painel."}), 401
-    return None
 
 
 @contextmanager
@@ -75,6 +65,17 @@ def initialize_database() -> None:
                 item_id INTEGER NOT NULL,
                 source TEXT NOT NULL,
                 destination TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS video_analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                analyzed_at TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                events_json TEXT NOT NULL
             )
             """
         )
@@ -170,6 +171,24 @@ def record_observations(items: list[dict], occurred_at: str) -> None:
         )
 
 
+def save_video_analysis(filename: str, analysis: dict) -> dict:
+    analyzed_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    events_json = json.dumps(analysis["events"], ensure_ascii=False)
+    with connect_database() as connection:
+        cursor = connection.execute(
+            "INSERT INTO video_analyses (filename, analyzed_at, summary, events_json) "
+            "VALUES (?, ?, ?, ?)",
+            (filename, analyzed_at, analysis["summary"], events_json),
+        )
+        analysis_id = cursor.lastrowid
+    return {
+        "id": analysis_id,
+        "filename": filename,
+        "analyzed_at": analyzed_at,
+        **analysis,
+    }
+
+
 def valid_camera_url(value: object) -> bool:
     if not isinstance(value, str) or len(value) > 2048:
         return False
@@ -198,25 +217,11 @@ def local_network_ip() -> str:
     return "127.0.0.1"
 
 
-@app.post("/api/auth")
-def authorize():
-    payload = request.get_json(silent=True) or {}
-    supplied_token = payload.get("token", "")
-    if not isinstance(supplied_token, str) or not hmac.compare_digest(
-        supplied_token, ACCESS_TOKEN
-    ):
-        return jsonify({"error": "Chave de acesso inválida."}), 401
-    session.clear()
-    session["authenticated"] = True
-    return jsonify({"message": "Acesso autorizado."})
-
-
 @app.get("/api/mobile-link")
 def mobile_link():
-    public_url = os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
-    base_url = public_url.rstrip("/") if public_url else f"http://{local_network_ip()}:5000"
+    base_url = f"http://{local_network_ip()}:{os.getenv('PORT', '5000')}"
     return jsonify({
-        "url": f"{base_url}/mobile#token={ACCESS_TOKEN}",
+        "url": f"{base_url}/mobile",
     })
 
 
@@ -230,9 +235,21 @@ def mobile():
     return render_template("mobile.html")
 
 
+@app.get("/service-worker.js")
+def service_worker():
+    response = send_from_directory(
+        ROOT / "static",
+        "service-worker.js",
+        mimetype="application/javascript",
+    )
+    response.headers["Service-Worker-Allowed"] = "/"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.errorhandler(RequestEntityTooLarge)
 def request_too_large(_error):
-    return jsonify({"error": "A imagem excede o limite de 1 MB."}), 413
+    return jsonify({"error": "O vídeo excede o limite de 100 MB."}), 413
 
 
 @app.get("/api/state")
@@ -248,12 +265,26 @@ def state():
             "SELECT id, occurred_at, item_name, location, quantity, confidence "
             "FROM gemini_observations ORDER BY id DESC LIMIT 50"
         ).fetchall()
+        video_analyses = connection.execute(
+            "SELECT id, filename, analyzed_at, summary, events_json "
+            "FROM video_analyses ORDER BY id DESC LIMIT 10"
+        ).fetchall()
     return jsonify({
         "camera": monitor.status(),
         "gemini": gemini.status(),
         "zones": zones,
         "events": [dict(row) for row in rows],
         "observations": [dict(row) for row in observations],
+        "video_analyses": [
+            {
+                "id": row["id"],
+                "filename": row["filename"],
+                "analyzed_at": row["analyzed_at"],
+                "summary": row["summary"],
+                "events": json.loads(row["events_json"]),
+            }
+            for row in video_analyses
+        ],
     })
 
 
@@ -270,38 +301,76 @@ def set_camera():
     return jsonify({"message": "Conexão com a câmera iniciada."}), 202
 
 
-@app.post("/api/camera/browser/start")
-def start_browser_camera():
-    monitor.start_browser(record_movement)
-    return jsonify({"message": "Aguardando imagens da câmera do celular."}), 202
+@app.post("/api/camera/mobile")
+def set_mobile_camera():
+    try:
+        address = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        address = None
+    if (
+        isinstance(address, ipaddress.IPv6Address)
+        and address.ipv4_mapped is not None
+    ):
+        address = address.ipv4_mapped
+    if (
+        not isinstance(address, ipaddress.IPv4Address)
+        or not address.is_private
+        or address.is_loopback
+        or address.is_link_local
+    ):
+        return jsonify({
+            "error": "Não foi possível detectar o IP privado do celular. "
+            "Abra o painel pela mesma rede Wi-Fi."
+        }), 400
+
+    source = f"http://{address.compressed}:8080/video"
+    monitor.start(source, record_movement)
+    return jsonify({"message": "Conectando à câmera deste celular."}), 202
 
 
-@app.post("/api/camera/browser/frame")
-def submit_browser_camera_frame():
-    if request.mimetype != "image/jpeg":
-        return jsonify({"error": "Envie a imagem como image/jpeg."}), 415
-    image_bytes = request.get_data(cache=False)
-    if not image_bytes:
-        return jsonify({"error": "A imagem enviada está vazia."}), 400
-    frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if frame is None:
-        return jsonify({"error": "Não foi possível decodificar a imagem."}), 400
-    height, width = frame.shape[:2]
-    if width > 1280 or height > 960:
-        return jsonify({"error": "Reduza a resolução da câmera para no máximo 1280 × 960."}), 400
-
-    result = monitor.submit_browser_frame(frame)
-    if result == "inactive":
-        return jsonify({"error": "Inicie a câmera do celular antes de enviar imagens."}), 409
-    if result == "rate_limited":
-        return jsonify({"error": "Aguarde antes de enviar outro quadro."}), 429
-    return jsonify({"message": "Imagem recebida."}), 202
-
-
-@app.post("/api/camera/browser/stop")
-def stop_browser_camera():
+@app.post("/api/camera/stop")
+def stop_camera():
     monitor.stop()
     return jsonify({"message": "Câmera desconectada."})
+
+
+@app.post("/api/videos/analyze")
+def analyze_video():
+    if not os.getenv("GEMINI_API_KEY"):
+        return jsonify({"error": "Configure GEMINI_API_KEY no arquivo .env para analisar vídeos."}), 503
+
+    video = request.files.get("video")
+    if video is None or not video.filename:
+        return jsonify({"error": "Selecione um vídeo para analisar."}), 400
+    extension = Path(video.filename).suffix.lower()
+    mime_type = VIDEO_MIME_TYPES.get(extension)
+    if mime_type is None:
+        return jsonify({"error": "Formato não suportado. Use MP4, MOV, WEBM ou AVI."}), 415
+
+    filename = secure_filename(Path(video.filename).name) or f"video{extension}"
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            video.save(temporary_file)
+
+        with zones_lock:
+            zones = list(load_zones())
+        analysis = GeminiVisionClient(
+            os.environ["GEMINI_API_KEY"],
+            os.getenv("GEMINI_MODEL"),
+        ).analyze_video(temporary_path, mime_type, zones)
+        return jsonify(save_video_analysis(filename, analysis)), 200
+    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+        return jsonify({"error": str(error)}), 502
+    except Exception as error:
+        app.logger.exception("Falha ao analisar vídeo com Gemini")
+        return jsonify({
+            "error": f"A análise do vídeo falhou ({type(error).__name__}). Confira a chave, o modelo e a conexão.",
+        }), 502
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 @app.post("/api/zones")
@@ -345,12 +414,7 @@ atexit.register(gemini.stop)
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
-    if os.getenv("RENDER_EXTERNAL_URL"):
-        address = os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
-        print(f"Painel hospedado: {address}")
-        app.run(host="0.0.0.0", port=port, threaded=True)
-    else:
-        address = local_network_ip()
-        print(f"Painel local: http://{address}:{port}/#token={ACCESS_TOKEN}")
-        print(f"Acesso para celular (mesma rede Wi-Fi): http://{address}:{port}/mobile#token={ACCESS_TOKEN}")
-        app.run(host=address, port=port, threaded=True)
+    address = local_network_ip()
+    print(f"Painel local: http://{address}:{port}/")
+    print(f"Acesso para celular (mesma rede Wi-Fi): http://{address}:{port}/mobile")
+    app.run(host=address, port=port, threaded=True)

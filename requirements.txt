@@ -2,4 +2,3 @@ Flask>=3.0,<4
 opencv-python-headless>=4.10,<5
 google-genai>=2.3,<4
 python-dotenv>=1.0,<2
-gunicorn>=23,<24; sys_platform != "win32"
